@@ -115,6 +115,37 @@ fn rejects_linked_files_and_subdirectories() {
 }
 
 #[test]
+fn rejects_impossible_layouts_even_with_a_matching_digest() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let data = catalogue(dir);
+    let reject = |bytes: &[u8]| {
+        publish(dir, bytes);
+        assert!(files::load(dir).is_err());
+    };
+    reject(b"VODKAV02\0\0\0\0\0\0\0\0");
+    // Both lengths are even, but neither fits the declared intro.
+    reject(&data[..data.len() - 2]);
+    reject(&[&data[..], &[0, 0]].concat());
+    for (offset, value) in [(8, 200_001u32), (12, 32_000_001), (28, u32::MAX), (36, 5)] {
+        let mut bad = data.clone();
+        bad[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+        reject(&bad);
+    }
+    let mut two = data.clone();
+    two[8..12].copy_from_slice(&2u32.to_le_bytes());
+    two[12..16].copy_from_slice(&16u32.to_le_bytes());
+    let second = two.len();
+    two.extend_from_slice(&data[16..]);
+    reject(&two); // duplicate line id
+    two[second] ^= 1;
+    publish(dir, &two);
+    assert_eq!(files::load(dir).unwrap().0.len(), 2);
+    two[34..36].copy_from_slice(&16u16.to_le_bytes());
+    reject(&two); // the first line claims all packets
+}
+
+#[test]
 fn rejects_malformed_and_rewritten_indexes() {
     let temp = tempfile::tempdir().unwrap();
     let dir = temp.path();

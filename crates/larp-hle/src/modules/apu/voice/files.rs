@@ -23,6 +23,8 @@ struct Manifest {
 struct Entry {
     #[serde(default)]
     scene: bool,
+    #[serde(default)]
+    standalone: bool,
     id: String,
     samples: usize,
     skip: usize,
@@ -93,14 +95,36 @@ pub(super) fn read(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
-fn hex(s: &str, len: usize) -> bool {
+pub(super) fn hex(s: &str, len: usize) -> bool {
     s.len() == len
         && s.bytes()
             .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
 }
 
+pub(super) const MAX_SAMPLES: usize = 48_000 * 180;
+pub(super) const MAX_PACKETS: usize = 12_000;
+
+pub(super) fn extent(samples: usize, skip: usize, packets: usize) -> io::Result<()> {
+    check(
+        (1..=MAX_SAMPLES).contains(&samples)
+            && skip <= 5760
+            && (1..=MAX_PACKETS).contains(&packets),
+        "invalid voice extent",
+    )
+}
+
+pub(super) fn packet_frames(frames: usize) -> io::Result<()> {
+    check(
+        (120..=5760).contains(&frames) && frames.is_multiple_of(120),
+        "bad voice frames",
+    )
+}
+
 pub(super) fn take(dir: &Path, key: &str, count: usize) -> io::Result<Vec<i16>> {
-    check(hex(key, 64), "bad take id")?;
+    check(
+        hex(key, 64) && (1..=MAX_SAMPLES).contains(&count),
+        "bad take id or length",
+    )?;
     let size = 44 + 2 * count;
     let bytes = read(&dir.join("takes").join(format!("{key}.wav")), size as u64)?;
     check(
@@ -170,19 +194,15 @@ pub(super) fn reload(dir: &Path, active: &Book) -> io::Result<Book> {
             hex(&entry.id, 24) && seen.insert(entry.id.clone()),
             "bad or duplicate id",
         )?;
+        extent(entry.samples, entry.skip, entry.packets.len())?;
         check(
-            entry.skip <= 5760
-                && (1..=48000 * 180).contains(&entry.samples)
-                && (1..=12000).contains(&entry.packets.len()),
-            "invalid line extent",
+            !entry.standalone || (entry.scene && entry.take.is_some()),
+            "invalid voice flags",
         )?;
-        let mut packets = Vec::new();
+        let mut packets = Vec::with_capacity(entry.packets.len());
         let mut total = 0;
         for stamp in entry.packets {
-            check(
-                (120..=5760).contains(&stamp.frames) && stamp.frames.is_multiple_of(120),
-                "bad frame count",
-            )?;
+            packet_frames(stamp.frames)?;
             let hash = blake3::Hash::from_hex(stamp.hash)
                 .map_err(|_| io::Error::other("bad packet hash"))?;
             packets.push(Packet {

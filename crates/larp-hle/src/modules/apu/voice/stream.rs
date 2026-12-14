@@ -129,10 +129,9 @@ impl Cache {
     // The publisher supplies a verified prefix. No file-system calls here.
     pub(super) fn clip(&self, key: &str, samples: usize, prefix: &[i16]) -> io::Result<Arc<Clip>> {
         files::check(
-            key.len() == 64
-                && key.bytes().all(|c| matches!(c,b'0'..=b'9'|b'a'..=b'f'))
-                && (1..=48000 * 180).contains(&samples)
-                && prefix.len() <= samples.min(3840),
+            files::hex(key, 64)
+                && (1..=files::MAX_SAMPLES).contains(&samples)
+                && prefix.len() <= samples.min(super::binary::PREFIX),
             "bad streaming clip",
         )?;
         self.0

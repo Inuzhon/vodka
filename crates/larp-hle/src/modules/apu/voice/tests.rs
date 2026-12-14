@@ -259,6 +259,10 @@ fn invalid_pcm_and_paths_cannot_be_published() {
     let path = dir.path().join("current.json");
     std::fs::write(&path, value.to_string()).unwrap();
     assert!(files::load(dir.path()).is_ok());
+    value["entries"][0]["standalone"] = true.into();
+    std::fs::write(&path, value.to_string()).unwrap();
+    assert!(files::load(dir.path()).is_err());
+    value["entries"][0]["standalone"] = false.into();
     for name in ["../other".to_string(), "0".repeat(64)] {
         value["entries"][0]["take"] = name.into();
         std::fs::write(&path, value.to_string()).unwrap();

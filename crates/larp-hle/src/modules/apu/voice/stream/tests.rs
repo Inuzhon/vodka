@@ -309,6 +309,25 @@ fn worker_loads_whole_clip_once_and_never_blocks_decoder() {
 }
 
 #[test]
+fn invalid_wave_headers_fail_even_with_correct_size_and_digest() {
+    let dir = tempfile::tempdir().unwrap();
+    let key = wav(dir.path(), 42);
+    let takes = dir.path().join("takes");
+    let bytes = fs::read(takes.join(format!("{key}.wav"))).unwrap();
+    for i in [0, 4, 8, 12, 16, 20, 22, 24, 28, 32, 34, 36, 40] {
+        let mut invalid = bytes.clone();
+        invalid[i] ^= 1;
+        let name = blake3::hash(&invalid).to_hex();
+        fs::write(takes.join(format!("{name}.wav")), invalid).unwrap();
+        assert!(files::take(dir.path(), &name, N).is_err(), "offset {i}");
+    }
+    for n in [0, N - 1, N + 1, usize::MAX] {
+        assert!(files::take(dir.path(), &key, n).is_err());
+    }
+    assert_eq!(files::take(dir.path(), &key, N).unwrap(), vec![42; N]);
+}
+
+#[test]
 fn corrupted_changed_missing_or_mismatched_takes_are_cold() {
     let dir = tempfile::tempdir().unwrap();
     let cache = Cache::new(dir.path()).unwrap();

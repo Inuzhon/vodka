@@ -1,7 +1,11 @@
 //! Published v2 catalogues contain the packet map and verified 80 ms intros.
 //! Read once on the publisher thread without retaining a second encoded copy.
 //! WAVs remain content-addressed. Only the loader thread reads their tails.
-use super::{Book, Line, Packet, files::check, stream::Cache};
+use super::{
+    Book, Line, Packet,
+    files::{self, check},
+    stream::Cache,
+};
 use serde::Deserialize;
 use std::{
     collections::HashSet,
@@ -12,7 +16,7 @@ use std::{
 
 pub(super) const PREFIX: usize = 3840;
 const LIMIT: u64 = 2_254_857_830;
-const MAX_INTROS: usize = 1 << 30;
+const MAX_INTROS: u64 = 1 << 30;
 
 #[derive(Deserialize)]
 struct Descriptor {
@@ -72,7 +76,7 @@ pub(super) fn open(dir: &Path, json: &[u8]) -> io::Result<Option<Book>> {
         expected.to_hex().as_str() == name,
         "noncanonical streaming catalogue id",
     )?;
-    let file = super::files::open(&dir.join("indices").join(format!("{name}.bin")))?;
+    let file = files::open(&dir.join("indices").join(format!("{name}.bin")))?;
     let meta = file.metadata()?;
     check(
         meta.is_file() && (16..=LIMIT).contains(&meta.len()),
@@ -87,21 +91,30 @@ pub(super) fn open(dir: &Path, json: &[u8]) -> io::Result<Option<Book>> {
     let count = input.u32()?;
     let mut packets_left = input.u32()?;
     check(
-        count <= 200_000 && (count..=32_000_000).contains(&packets_left),
+        (1..=200_000).contains(&count)
+            && (count..=32_000_000).contains(&packets_left)
+            && packets_left <= count * files::MAX_PACKETS,
         "bad catalogue counts",
     )?;
-    let min_size = count * 56 + packets_left * 34;
+    // Each line contributes 56 fixed bytes, each packet 34. Only whole
+    // PCM16 samples can occupy the rest. Reserve that budget before parsing
+    // any intro so a malformed line cannot consume the next line's header.
+    let fixed = count as u64 * 56 + packets_left as u64 * 34;
+    let mut intro_bytes = input
+        .left
+        .checked_sub(fixed)
+        .ok_or_else(|| io::Error::other("short voice index"))?;
     check(
-        (min_size as u64..=(min_size + MAX_INTROS) as u64).contains(&input.left),
+        intro_bytes.is_multiple_of(2)
+            && intro_bytes <= MAX_INTROS.min(count as u64 * 2 * PREFIX as u64),
         "bad index extent",
     )?;
     let cache = Cache::new(dir)?;
     let mut seen = HashSet::with_capacity(count);
     let mut lines = Vec::with_capacity(count);
-    let mut intros = 0;
     let mut encoded = Vec::new();
     let mut pcm = [0i16; PREFIX];
-    for _ in 0..count {
+    for remaining in (0..count).rev() {
         let id = id_hex(input.bytes()?);
         check(seen.insert(id), "duplicate voice id")?;
         let samples = input.u32()?;
@@ -111,15 +124,13 @@ pub(super) fn open(dir: &Path, json: &[u8]) -> io::Result<Option<Book>> {
         let take = input.bytes::<32>()?;
         let has = flags & 2 != 0;
         check(
-            flags & !7 == 0 && (flags & 4 == 0 || flags & 3 == 3) && (take != [0; 32]) == has,
+            matches!(flags, 0..=3 | 7) && (take != [0; 32]) == has,
             "invalid voice flags",
         )?;
+        files::extent(samples, skip, n)?;
         check(
-            (1..=48000 * 180).contains(&samples)
-                && skip <= 5760
-                && (1..=12000).contains(&n)
-                && n <= packets_left,
-            "invalid voice extent",
+            (n + remaining..=n + remaining * files::MAX_PACKETS).contains(&packets_left),
+            "inconsistent voice packet count",
         )?;
         packets_left -= n;
         encoded.resize(34 * n, 0);
@@ -128,10 +139,7 @@ pub(super) fn open(dir: &Path, json: &[u8]) -> io::Result<Option<Book>> {
         let mut total = 0;
         for row in encoded.as_chunks::<34>().0 {
             let frames = u16::from_le_bytes([row[32], row[33]]) as usize;
-            check(
-                (120..=5760).contains(&frames) && frames.is_multiple_of(120),
-                "bad voice frames",
-            )?;
+            files::packet_frames(frames)?;
             let mut hash = [0; 32];
             hash.copy_from_slice(&row[..32]);
             packets.push(Packet { hash, frames });
@@ -140,8 +148,9 @@ pub(super) fn open(dir: &Path, json: &[u8]) -> io::Result<Option<Book>> {
         check(total >= samples + skip, "truncated voice sequence")?;
         let clip = if has {
             let len = samples.min(PREFIX);
-            intros += 2 * len;
-            check(intros <= MAX_INTROS, "voice prefix limit")?;
+            intro_bytes = intro_bytes
+                .checked_sub(2 * len as u64)
+                .ok_or_else(|| io::Error::other("truncated voice prefix"))?;
             encoded.resize(len * 2, 0);
             input.read(&mut encoded)?;
             for (dst, bytes) in pcm.iter_mut().zip(encoded.as_chunks::<2>().0) {
@@ -168,6 +177,7 @@ pub(super) fn open(dir: &Path, json: &[u8]) -> io::Result<Option<Book>> {
     }
     check(
         packets_left == 0
+            && intro_bytes == 0
             && input.left == 0
             && input.file.read(&mut [0])? == 0
             && input.hash.finalize() == expected,
@@ -181,7 +191,7 @@ pub(super) fn open(dir: &Path, json: &[u8]) -> io::Result<Option<Book>> {
 // A snapshot is an optional accelerator for the editable v1 table. It
 // must never shadow a newer edit, or prevent recovery from a torn cache.
 pub(super) fn cached(dir: &Path, json: &[u8]) -> Option<Book> {
-    let marker = super::files::read(&dir.join("stream.json"), 1024).ok()?;
+    let marker = files::read(&dir.join("stream.json"), 1024).ok()?;
     let meta: serde_json::Value = serde_json::from_slice(&marker).ok()?;
     if meta["source"].as_str()? != blake3::hash(json).to_hex().as_str() {
         return None;
