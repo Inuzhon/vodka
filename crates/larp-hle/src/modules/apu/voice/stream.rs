@@ -86,6 +86,14 @@ impl Drop for Slot {
     }
 }
 
+impl Slot {
+    fn verified_pcm(&self, dir: &Path) -> io::Result<Vec<i16>> {
+        let data = files::take(dir, &self.key, self.len)?;
+        files::check(data.starts_with(&self.prefix), "voice intro mismatch")?;
+        Ok(data)
+    }
+}
+
 impl Cache {
     pub(super) fn new(dir: &Path) -> io::Result<Self> {
         Self::start(dir, PCM_BYTES, PIN_MS)
@@ -175,6 +183,11 @@ impl Cache {
 }
 
 impl Clip {
+    // Publisher only. A fully resident edition no longer needs the slot.
+    pub(super) fn load_pcm(&self, dir: &Path) -> io::Result<Vec<i16>> {
+        self.slot.verified_pcm(dir)
+    }
+
     pub(super) fn len(&self) -> usize {
         self.slot.len
     }
@@ -315,7 +328,7 @@ impl Worker {
             slot.state.store(EMPTY, Release);
             return;
         }
-        let result = files::take(&self.dir, &slot.key, slot.len);
+        let result = slot.verified_pcm(&self.dir);
         let elapsed = since.elapsed();
         self.counts
             .max_load_us
@@ -323,7 +336,7 @@ impl Worker {
         if elapsed > Duration::from_millis(80) {
             self.counts.slow.fetch_add(1, Relaxed);
         }
-        let Some(data) = result.ok().filter(|d| d.starts_with(&slot.prefix)) else {
+        let Ok(data) = result else {
             slot.prefix_ok.store(false, Release);
             slot.retry_ms.store(self.now() + 5000, Relaxed);
             slot.state.store(INVALID, Release);

@@ -157,6 +157,30 @@ impl Audio {
         // SAFETY: the command completed and wrote at least one sample.
         unsafe { result.output.cast::<f32>().read_unaligned() }
     }
+
+    fn decode_mono(&self, bytes: &[u8], first: u32, count: u32) -> Vec<u8> {
+        let mut command = self.packet(0, 0, bytes, count);
+        command.first_frame = first;
+        let result = run(self.handle, (&raw const command).cast());
+        assert_eq!(
+            (result.error, result.frames, result.output_length),
+            (S_OK, count, 4 * count)
+        );
+        // SAFETY: this command completed and the next one has not been submitted.
+        unsafe { std::slice::from_raw_parts(result.output, result.output_length as usize) }.to_vec()
+    }
+}
+
+pub(super) fn check_first_packet(bridge: &Arc<Bridge>, packet: &[u8], expected: &[i16]) {
+    let pcm: Vec<_> = expected
+        .iter()
+        .flat_map(|&s| (f32::from(s) / 32768.).to_le_bytes())
+        .collect();
+    for pure in [false, true] {
+        let audio = Audio::new(Some(Arc::clone(bridge)), pure, 1, false);
+        audio.activate(0, 1);
+        assert_eq!(audio.decode_mono(packet, 0, FRAMES as u32), pcm);
+    }
 }
 
 #[test]
@@ -200,16 +224,7 @@ fn original_decoder_stays_in_sync_through_replacement() {
         for audio in [&dubbed, &original] {
             audio.activate(0, 1);
         }
-        let decode = |audio: &Audio, bytes: &[u8]| {
-            let command = audio.packet(0, 0, bytes, 512);
-            let result = run(audio.handle, (&raw const command).cast());
-            assert_eq!(
-                (result.error, result.frames, result.output_length),
-                (S_OK, 512, 2048)
-            );
-            // SAFETY: this command completed and the next one has not been submitted.
-            unsafe { std::slice::from_raw_parts(result.output, 2048) }.to_vec()
-        };
+        let decode = |audio: &Audio, bytes: &[u8]| audio.decode_mono(bytes, 120, 512);
         assert_eq!(decode(&dubbed, &a), decode(&original, &a));
         assert_ne!(decode(&dubbed, &b), decode(&original, &b));
         assert_eq!(decode(&dubbed, &c), decode(&original, &c));
@@ -352,7 +367,7 @@ fn reload_shares_validated_pcm_only() {
     let [a, b, _] = packets();
     publish(dir, &a, &b, Some(123));
     let first = files::load(dir).unwrap();
-    let second = files::reload(dir, &first).unwrap();
+    let second = files::reload(dir, &first, 0).unwrap();
     let old = first.0[0].samples.as_ref().unwrap();
     assert!(Arc::ptr_eq(old, second.0[0].samples.as_ref().unwrap()));
     let file = fs::read_dir(dir.join("takes"))
@@ -362,9 +377,9 @@ fn reload_shares_validated_pcm_only() {
         .unwrap()
         .path();
     fs::write(file, b"broken").unwrap();
-    assert!(files::reload(dir, &second).is_err());
+    assert!(files::reload(dir, &second, 0).is_err());
     publish(dir, &a, &b, Some(456));
-    let changed = files::reload(dir, &second).unwrap();
+    let changed = files::reload(dir, &second, 0).unwrap();
     assert_eq!(changed.0[0].samples.as_ref().unwrap()[0], 456);
     assert_eq!(old[0], 123);
 }

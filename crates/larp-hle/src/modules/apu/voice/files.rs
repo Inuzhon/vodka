@@ -5,7 +5,7 @@
 use super::{Book, Bridge, Edition, Hit, Line, Packet, Relaxed, Totals, binary, global, stream};
 use serde::Deserialize;
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     fs,
     io::{self, Read, Write},
     path::Path,
@@ -151,26 +151,70 @@ pub(super) fn take(dir: &Path, key: &str, count: usize) -> io::Result<Vec<i16>> 
         .collect())
 }
 
+#[cfg(test)]
 pub(super) fn load(dir: &Path) -> io::Result<Book> {
-    reload(dir, &Book::default())
+    reload(dir, &Book::default(), 0)
+}
+
+fn previous_pcm(active: &Book) -> HashMap<[u8; 24], &Arc<[i16]>> {
+    active
+        .0
+        .iter()
+        .filter_map(|line| Some((line.id, line.samples.as_ref()?)))
+        .collect()
+}
+
+fn share(pcm: Vec<i16>, previous: Option<&Arc<[i16]>>) -> Arc<[i16]> {
+    match previous {
+        Some(old) if old.as_ref() == pcm.as_slice() => Arc::clone(old),
+        _ => pcm.into(),
+    }
+}
+
+// Decide for the whole edition before touching any WAV. A partial warmup
+// would make seek behaviour depend on catalogue order. Publish only after
+// all requested audio has passed the same checks as a streamed take.
+fn resident(dir: &Path, active: &Book, mut book: Book, budget: u64) -> io::Result<Book> {
+    if budget == 0 {
+        return Ok(book);
+    }
+    let bytes: u64 = book
+        .0
+        .iter()
+        .filter_map(|line| line.clip.as_ref())
+        .map(|clip| 2 * clip.len() as u64)
+        .sum();
+    if bytes > budget {
+        tracing::info!(
+            bytes,
+            budget,
+            "voice pack exceeds preload budget, streaming"
+        );
+        return Ok(book);
+    }
+    let existing = previous_pcm(active);
+    for line in &mut book.0 {
+        if let Some(clip) = line.clip.take() {
+            line.samples = Some(share(clip.load_pcm(dir)?, existing.get(&line.id).copied()));
+        }
+    }
+    book.3 = None;
+    tracing::info!(bytes, "voice pack preloaded");
+    Ok(book)
 }
 
 // Keep immutable PCM shared across editions. Revalidate every file on the
 // publisher thread even if the manifest still names the previous hash.
-pub(super) fn reload(dir: &Path, active: &Book) -> io::Result<Book> {
+pub(super) fn reload(dir: &Path, active: &Book, budget: u64) -> io::Result<Book> {
     let json = read(&dir.join("current.json"), 64 << 20)?;
     if json.len() <= 1024 {
         if let Some(book) = binary::open(dir, &json)? {
-            return Ok(book);
+            return resident(dir, active, book, budget);
         }
     } else if let Some(book) = binary::cached(dir, &json) {
-        return Ok(book);
+        return resident(dir, active, book, budget);
     }
-    let existing: std::collections::HashMap<_, _> = active
-        .0
-        .iter()
-        .filter_map(|line| Some((line.id, line.samples.as_ref()?)))
-        .collect();
+    let existing = previous_pcm(active);
     let manifest: Manifest = serde_json::from_slice(&json)?;
     check(
         manifest.version == 1 && manifest.entries.len() <= 10000,
@@ -186,7 +230,7 @@ pub(super) fn reload(dir: &Path, active: &Book) -> io::Result<Book> {
         .filter(|e| e.take.is_some())
         .try_fold(0usize, |n, e| n.checked_add(e.samples))
         .ok_or_else(|| io::Error::other("PCM length overflow"))?;
-    let cache = (frames > (64 << 20))
+    let cache = (frames as u64 > (64 << 20).max(budget / 2))
         .then(|| stream::Cache::new(dir))
         .transpose()?;
     for entry in manifest.entries {
@@ -222,10 +266,7 @@ pub(super) fn reload(dir: &Path, active: &Book) -> io::Result<Book> {
                     Some(cache.clip(&key, entry.samples, &pcm[..pcm.len().min(binary::PREFIX)])?);
                 None
             } else {
-                Some(match existing.get(&id) {
-                    Some(old) if old.as_ref() == pcm.as_slice() => Arc::clone(old),
-                    _ => pcm.into(),
-                })
+                Some(share(pcm, existing.get(&id).copied()))
             }
         } else {
             None
@@ -429,6 +470,16 @@ pub(super) fn preload(dir: std::path::PathBuf, logs: bool) -> io::Result<Arc<Bri
         "voice directory must be absolute and outside the checkout",
     )?;
     let dir = fs::canonicalize(dir)?;
+    let budget = match std::env::var("LARP_VOICE_PRELOAD_MIB") {
+        Ok(value) => match value.trim().parse::<u64>() {
+            Ok(mib @ 0..=2048) => mib << 20,
+            _ => {
+                tracing::warn!("LARP_VOICE_PRELOAD_MIB must be 0..=2048, ignoring");
+                0
+            }
+        },
+        Err(_) => 0,
+    };
     let stamp = revision(&dir, "current.json")?;
     let global_stamp = if logs {
         revision(&dir, global::FILE).unwrap_or_default()
@@ -436,7 +487,7 @@ pub(super) fn preload(dir: std::path::PathBuf, logs: bool) -> io::Result<Arc<Bri
         None
     };
     let book = if stamp.is_some() {
-        load(&dir)?
+        reload(&dir, &Book::default(), budget)?
     } else {
         Book::default()
     };
@@ -474,6 +525,7 @@ pub(super) fn preload(dir: std::path::PathBuf, logs: bool) -> io::Result<Arc<Bri
         stamp,
         global_stamp,
         logs,
+        budget,
     )
 }
 
@@ -483,6 +535,7 @@ fn spawn(
     stamp: Revision,
     global_stamp: Revision,
     logs: bool,
+    budget: u64,
 ) -> io::Result<Arc<Bridge>> {
     let (events, rx) = mpsc::sync_channel(1024);
     let bridge = Arc::new(Bridge {
@@ -522,7 +575,7 @@ fn spawn(
                     let current = revision(&dir, "current.json").unwrap_or(previous);
                     if current != previous && retired.len() < 2 {
                         let updated = if current.is_some() {
-                            reload(&dir, &active)
+                            reload(&dir, &active, budget)
                         } else {
                             Ok(Book::default())
                         };

@@ -187,6 +187,36 @@ fn bridge(book: Book) -> Bridge {
 }
 
 #[test]
+fn preload_is_all_or_nothing_and_checks_the_embedded_intro() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let mut data = catalogue(dir);
+    publish(dir, &data);
+    let budget = 2 * 8 * 960;
+    let load = |limit| files::reload(dir, &Book::default(), limit);
+    assert!(load(budget - 1).unwrap().0[0].clip.is_some());
+    let book = load(budget).unwrap();
+    assert!(book.3.is_none() && book.0[0].clip.is_none());
+    let next = files::reload(dir, &book, budget).unwrap();
+    assert!(Arc::ptr_eq(
+        book.0[0].samples.as_ref().unwrap(),
+        next.0[0].samples.as_ref().unwrap()
+    ));
+    let mut pcm = [-1.; 960];
+    Cursor::default().receive(&bridge(book), &packet(5), &mut pcm);
+    for (i, sample) in pcm.iter().enumerate() {
+        assert_eq!(*sample, (5 * 960 + i) as f32 / 32768.);
+    }
+    // The index has its own valid digest, but no longer matches the WAV.
+    *data.last_mut().unwrap() ^= 1;
+    publish(dir, &data);
+    assert!(files::reload(dir, &next, budget).is_err());
+    fs::rename(dir.join("takes"), dir.join("moved")).unwrap();
+    assert!(load(budget - 1).is_ok());
+    assert!(load(budget).is_err());
+}
+
+#[test]
 fn cursor_keeps_version_across_prefix_and_stereo_tail() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();

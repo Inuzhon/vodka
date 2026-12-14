@@ -28,6 +28,18 @@ The streaming index keeps up to 80 ms of each recording in memory. A background 
 
 When a seek starts beyond a resident intro, the first packet can play in the original language while the worker fetches the recording. The following packet must confirm the position. If the recording is still unavailable when needed, the decoder keeps the original for the rest of that continuous line. An update takes effect on a subsequent line.
 
+### Start a seek with the replacement
+
+For a pack that fits in memory, set a PCM budget before launch. This example allows up to 2 GiB of decoded recordings per edition.
+
+```powershell
+$env:LARP_VOICE_PRELOAD_MIB = '2048'
+```
+
+VODKA verifies and loads all takes before making the edition available. A recognized, unambiguous scene seek can then use the replacement from its first packet. Startup and updates take longer. If a streamed pack exceeds the budget, the entire pack stays in streaming mode. A bad WAV or mismatched intro rejects the requested preload. The previous edition stays active on a failed update.
+
+The setting accepts 0 through 2048 MiB. Zero or unset keeps normal streaming behavior, including the existing 128 MiB threshold for small editable v1 packs. The budget covers PCM only. Indexes, temporary buffers and older editions still playing can use additional memory. Unchanged recordings share memory across preloaded editions.
+
 ## Package layout
 
 | Path | Purpose |
@@ -55,11 +67,22 @@ Run the synthetic tests in the source checkout on Windows.
 cargo test --locked -p larp-hle --lib modules::apu
 ```
 
-These tests generate their own packets and WAVs. They exercise both decoders, concurrent dialogue, hot reload, fallback, malformed inputs and cache eviction. To check a local v2 export without starting playback, run the following in a shell with `LARP_VOICE_DIR` set.
+These tests generate their own packets and WAVs. They exercise both decoders, concurrent dialogue, hot reload, fallback, malformed inputs, preload limits and cache eviction. To check a local v2 index without starting playback, run the following in a shell with `LARP_VOICE_DIR` set.
 
 ```powershell
 $env:VICTORY_REVIEW_LIVE = $env:LARP_VOICE_DIR
 cargo test --locked -p larp-hle --lib validate_published_audio -- --ignored --nocapture
+```
+
+The recorded seek checks require local fixtures outside the checkout. Point `VICTORY_VOICE_TRACE` at a directory containing `trace/<line-id>/0.opus`, `1.opus` and so on, with one mono 20 ms packet per file. Use a matching v2 edition with seekable scene tracks, at least 64 clips of 140 ms or longer and up to 2048 MiB of PCM. Use a separate trace of unrelated speech for `recorded_unregistered_neighbors`. No recordings are distributed here.
+
+```powershell
+$env:VICTORY_REVIEW_STREAM = $env:VICTORY_REVIEW_LIVE
+$env:LARP_VOICE_PRELOAD_MIB = '2048'
+cargo test --locked -p larp-hle --lib -- --ignored --nocapture --test-threads=1 recorded_cold_midpoint_then_cached_replay recorded_preloaded_midpoint_both_codecs stream_replay_overlapping_lines
+Remove-Item Env:LARP_VOICE_PRELOAD_MIB
+# Switch VICTORY_VOICE_TRACE to the unrelated speech before this command.
+cargo test --locked -p larp-hle --lib recorded_unregistered_neighbors -- --ignored --nocapture
 ```
 
 ## Credits
