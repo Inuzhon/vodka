@@ -36,6 +36,63 @@ fn until(mut f: impl FnMut() -> bool) {
 }
 
 #[test]
+fn shared_pause_transition_cannot_confirm_an_unrelated_midpoint() {
+    use super::super::{Book, Bridge, Cursor, Edition, Line, Packet};
+
+    // Two different recordings can share the last two 20 ms packets before
+    // a pause. Only the second of them is repeated inside the catalogue.
+    let (cache, requests) = Cache::channel();
+    let clip = cache.clip(&"0".repeat(64), N, &[16384; PREFIX]).unwrap();
+    let line = Line {
+        scene: true,
+        stats: Default::default(),
+        id: [b'a'; 24],
+        packets: [1u8, 2, 3, 4, 3]
+            .map(|n| Packet {
+                hash: *blake3::hash(&[n; 32]).as_bytes(),
+                frames: 960,
+            })
+            .into(),
+        skip: 0,
+        end: N,
+        samples: None,
+        clip: Some(Arc::clone(&clip)),
+    };
+    let (events, hits) = mpsc::sync_channel(4);
+    let bridge = Bridge {
+        book: RwLock::new(Edition {
+            active: Arc::new(Book::new(vec![line])),
+            ..Default::default()
+        }),
+        events,
+        totals: Default::default(),
+    };
+    let play = |cursor: &mut Cursor, n: u8| {
+        let mut pcm = [-1.; 960];
+        cursor.receive(&bridge, &[n; 32], &mut pcm);
+        pcm
+    };
+    for ready in [false, true] {
+        if ready {
+            *clip.slot.pcm.write().unwrap() = Some(vec![16384; N]);
+            clip.slot.state.store(READY, Release);
+        }
+        let mut cursor = Cursor::default();
+        for n in [2, 3] {
+            assert_eq!(play(&mut cursor, n), [-1.; 960]);
+        }
+        assert!(hits.try_recv().is_err());
+        assert!(requests.try_recv().is_err());
+    }
+    // The same transition is valid once playback began at the real start.
+    let mut cursor = Cursor::default();
+    for n in [1, 2, 3] {
+        assert_eq!(play(&mut cursor, n), [0.5; 960]);
+    }
+    assert!(hits.try_recv().unwrap().replaced);
+}
+
+#[test]
 fn cold_tail_followed_by_a_forward_jump_cannot_restore_the_dub_mid_sentence() {
     use super::super::{Book, Bridge, Cursor, Edition, Line, Packet};
 

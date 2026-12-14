@@ -234,6 +234,18 @@ impl Cursor {
         {
             let line = &current.0[p.line];
             let next = p.offset + packet.frames;
+            // A 20 ms transition into silence can occur in unlisted speech
+            // even if its first packet is unique in this catalogue. A shared
+            // second packet cannot confirm that entry. Check only fresh
+            // mid-line seeks, before prefetching or playing a cached take.
+            if p.index > 0
+                && packet.frames == 960
+                && let Some(following) = line.packets.get(p.index + 1)
+                && following.frames == 960
+                && current.1.get(following, &current.0).is_none()
+            {
+                return;
+            }
             if p.index > 0
                 && let Some(clip) = &line.clip
                 && !clip.can_start(next.saturating_sub(line.skip))
@@ -340,8 +352,7 @@ impl Cursor {
                 let n = data.len();
                 line.stats.position.store((src + n) as u64, Relaxed);
                 line.stats.samples.fetch_add(n as u64, Relaxed);
-                // Blend over two milliseconds rather than jumping to the
-                // Russian waveform at an arbitrary point in its cycle.
+                // Blend into the replacement waveform over two milliseconds.
                 for (i, (out, sample)) in pcm[dst * channels..]
                     .chunks_exact_mut(channels)
                     .zip(data)
