@@ -4,6 +4,8 @@ use super::*;
 use std::sync::mpsc;
 
 mod detection;
+mod runtime;
+mod seeks;
 
 #[test]
 #[ignore = "Reads a real Voice Studio edition from VICTORY_REVIEW_LIVE without publishing or playing"]
