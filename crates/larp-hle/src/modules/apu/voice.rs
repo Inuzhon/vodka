@@ -107,6 +107,30 @@ struct Line {
     clip: Option<Arc<stream::Clip>>,
 }
 
+impl Line {
+    // The title can shorten a run of 20 ms Opus silence in ordinary speech.
+    // Only skip more copies of the silent packet we have already played twice,
+    // and only if the first different packet matches in full. This is not
+    // a seek point: a new cursor still has to match the normal prefix.
+    fn after_pause(&self, index: usize, next: Packet) -> Option<usize> {
+        let pause = *self.packets.get(index)?;
+        if pause.frames != 960
+            || next.frames != 960
+            || index < 2
+            || self.packets[index - 2..index] != [pause; 2]
+            || pause.hash != *blake3::hash(&[0xf8, 0xff, 0xfe]).as_bytes()
+        {
+            return None;
+        }
+        // Bound the lookahead to 400 ms of missing silence.
+        let gap = self.packets[index..]
+            .iter()
+            .take(21)
+            .position(|p| *p != pause)?;
+        (self.packets[index + gap] == next).then_some(gap)
+    }
+}
+
 #[derive(Default)]
 struct Stats {
     samples: AtomicU64,
@@ -299,24 +323,36 @@ impl Cursor {
             // XApu can omit a run of silent packets. A unique forward
             // position in the same take is a continuation, not a new
             // language choice. Keep both the edition and any fallback.
-            if !self.identified || size < 16 || !window[0].scene || !book.2.maybe(packet) {
+            if !self.identified || size < 16 {
                 return false;
             }
-            let Some(point) = book.1.get(&packet, &book.0) else {
+            let line = &window[0];
+            let (index, offset) = if line.scene && book.2.maybe(packet) {
+                let Some(point) = book.1.get(&packet, &book.0) else {
+                    return false;
+                };
+                if point.line != start || point.index <= self.index {
+                    return false;
+                }
+                (point.index, point.offset)
+            } else if !line.scene
+                && let Some(gap) = line.after_pause(self.index, packet)
+            {
+                (self.index + gap, self.offset + gap * 960)
+            } else {
                 return false;
             };
-            if point.line != start || point.index <= self.index {
-                return false;
-            }
             if bridge.events.is_some() {
-                let stats = &window[0].stats;
+                let stats = &line.stats;
                 stats
                     .skipped
-                    .fetch_add((point.offset - self.offset) as u64, Relaxed);
-                stats.start(point.offset.saturating_sub(window[0].skip), None);
+                    .fetch_add((offset - self.offset) as u64, Relaxed);
+                if line.scene {
+                    stats.start(offset.saturating_sub(line.skip), None);
+                }
             }
-            self.index = point.index;
-            self.offset = point.offset;
+            self.index = index;
+            self.offset = offset;
         } else {
             self.candidates = start + lower..start + end;
         }

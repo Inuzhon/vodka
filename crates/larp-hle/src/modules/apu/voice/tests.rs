@@ -8,6 +8,44 @@ mod runtime;
 mod seeks;
 
 #[test]
+fn standalone_follows_a_shortened_opus_pause_only_on_an_identified_cursor() {
+    let pause = &[0xf8, 0xff, 0xfe];
+    let mut take = line(1, &[1, 2, 0, 0, 0, 0, 0, 3, 4], 0);
+    for (i, p) in take.packets.iter_mut().enumerate() {
+        p.frames = 960;
+        if (2..7).contains(&i) {
+            p.hash = *blake3::hash(pause).as_bytes();
+        }
+    }
+    take.end = take.packets.len() * 960;
+    take.skip = 312;
+    take.samples = Some((0..(take.end - take.skip) as i16).collect());
+    let (b, rx) = bridge(vec![take]);
+    let mut c = Cursor::default();
+    let play = |c: &mut Cursor, bytes: &[u8]| {
+        let mut out = [-1.; 960];
+        c.receive(&b, bytes, &mut out);
+        out
+    };
+    for bytes in [&[1; 32][..], &[2; 32], pause, pause, pause] {
+        play(&mut c, bytes);
+    }
+    assert_eq!(play(&mut c, &[3; 32])[0], (7. * 960. - 312.) / 32768.);
+    assert_eq!(play(&mut c, &[4; 32])[959], (9. * 960. - 313.) / 32768.);
+    let edition = b.book.read().unwrap();
+    assert_eq!(edition.active.0[0].stats.skipped.load(Relaxed), 2 * 960);
+    drop(edition);
+    assert_eq!(rx.try_iter().count(), 1);
+    for bytes in [pause.as_slice(), pause, pause, &[3; 32], &[4; 32]] {
+        assert_eq!(play(&mut c, bytes), [-1.; 960]);
+    }
+    for bytes in [&[1; 32][..], &[2; 32], pause, pause, pause] {
+        play(&mut c, bytes);
+    }
+    assert_eq!(play(&mut c, &[4; 32]), [-1.; 960]); // not the next distinct packet
+}
+
+#[test]
 #[ignore = "Reads a real Voice Studio edition from VICTORY_REVIEW_LIVE without publishing or playing"]
 fn validate_published_audio() {
     let dir = std::path::PathBuf::from(std::env::var_os("VICTORY_REVIEW_LIVE").unwrap());
