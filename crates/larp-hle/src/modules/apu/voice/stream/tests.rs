@@ -64,7 +64,7 @@ fn shared_pause_transition_cannot_confirm_an_unrelated_midpoint() {
             active: Arc::new(Book::new(vec![line])),
             ..Default::default()
         }),
-        events,
+        events: Some(events),
         totals: Default::default(),
     };
     let play = |cursor: &mut Cursor, n: u8| {
@@ -118,7 +118,7 @@ fn cold_tail_followed_by_a_forward_jump_cannot_restore_the_dub_mid_sentence() {
             active: Arc::new(Book::new(vec![line])),
             ..Default::default()
         }),
-        events: mpsc::sync_channel(4).0,
+        events: Some(mpsc::sync_channel(4).0),
         totals: Default::default(),
     };
     let mut cursor = Cursor::default();
@@ -176,7 +176,7 @@ fn cold_seek_is_provisional_and_never_undoes_a_confirmed_fallback() {
                 active: Arc::new(Book::new(vec![line])),
                 ..Default::default()
             }),
-            events,
+            events: Some(events),
             totals: Default::default(),
         };
         let mut cursor = Cursor::default();

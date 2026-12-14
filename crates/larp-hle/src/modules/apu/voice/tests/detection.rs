@@ -40,11 +40,12 @@ fn fixture(dir: &Path) {
 fn preflight_accepts_a_verified_global_index_without_any_live_takes() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
-    assert!(files::preload(dir.to_owned()).is_err());
+    assert!(files::preload(dir.to_owned(), true).is_err());
     fs::write(dir.join(global::FILE), b"bad index").unwrap();
-    assert!(files::preload(dir.to_owned()).is_err());
+    assert!(files::preload(dir.to_owned(), true).is_err());
     fixture(dir);
-    let bridge = files::preload(dir.to_owned()).unwrap();
+    assert!(files::preload(dir.to_owned(), false).is_err());
+    let bridge = files::preload(dir.to_owned(), true).unwrap();
     let edition = bridge.book.read().unwrap();
     assert_eq!((edition.index.lines, edition.index.pairs), (2, 3));
     assert!(edition.active.0.is_empty());

@@ -24,7 +24,7 @@ fn fixture() -> (Bridge, mpsc::Receiver<Hit>, Vec<PathBuf>) {
             active: Arc::new(files::load(&dir).unwrap()),
             ..Default::default()
         }),
-        events,
+        events: Some(events),
         totals: Default::default(),
     };
     (bridge, rx, tracks)

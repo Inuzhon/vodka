@@ -1,4 +1,4 @@
-//! Synthetic collisions, publication, event delivery and archive rotation.
+//! Synthetic collisions, publication, event delivery and log rotation.
 //! Copyright (C) 2026 the VIctory contributors. GPL-3.0-or-later.
 use super::*;
 use std::sync::mpsc;
@@ -49,6 +49,8 @@ fn busy_catalogue_and_full_event_queue_do_not_block_or_mix_wrong_audio() {
     for _ in 0..64 {
         assert!(
             b.events
+                .as_ref()
+                .unwrap()
                 .try_send(Hit {
                     id: [b'f'; 24],
                     replaced: false
@@ -123,7 +125,7 @@ fn bridge(mut lines: Vec<Line>) -> (Bridge, mpsc::Receiver<Hit>) {
                 active: Arc::new(Book::new(lines)),
                 ..Edition::default()
             }),
-            events,
+            events: Some(events),
             totals: Totals::default(),
         },
         rx,
@@ -261,7 +263,7 @@ fn invalid_pcm_and_paths_cannot_be_published() {
         value["entries"][0]["take"] = name.into();
         std::fs::write(&path, value.to_string()).unwrap();
         assert!(files::load(dir.path()).is_err());
-        assert!(files::preload(dir.path().to_owned()).is_err());
+        assert!(files::preload(dir.path().to_owned(), false).is_err());
     }
 }
 
@@ -297,24 +299,30 @@ fn missing_log_only_tracks_unreplaced_playback_and_rotates() {
     assert!(two.starts_with(&first));
     assert_eq!(two.lines().count(), 2);
     // Pad the final JSON line with legal trailing whitespace to the exact cap.
-    for seq in 5..=6 {
+    let archive = dir.join("missing-archive");
+    for seq in 5..=7 {
         let mut segment = fs::read(&path).unwrap();
         assert_eq!(segment.pop(), Some(b'\n'));
-        segment.resize(files::MISSING_BYTES as usize - 1, b' ');
+        segment.resize(files::LOG_BYTES as usize - 1, b' ');
         segment.push(b'\n');
         fs::write(&path, segment).unwrap();
         files::event(dir, hit, seq).unwrap();
-        assert_eq!(old.metadata().unwrap().len(), files::MISSING_BYTES);
+        assert_eq!(old.metadata().unwrap().len(), files::LOG_BYTES);
         let previous = fs::read_to_string(&old).unwrap();
         let tail: serde_json::Value =
             serde_json::from_str(previous.lines().next_back().unwrap()).unwrap();
         assert_eq!(tail["seq"], seq - 1);
         let current: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
         assert_eq!(current["seq"], seq);
+        if seq == 6 {
+            assert!(!archive.exists());
+            fs::create_dir(&archive).unwrap();
+            fs::write(archive.join("42-10.jsonl"), &first).unwrap();
+        }
     }
-    let mut archived = fs::read_dir(dir.join("missing-archive")).unwrap();
-    let archive = archived.next().unwrap().unwrap().path();
-    assert!(archived.next().is_none());
-    assert_eq!(archive.metadata().unwrap().len(), files::MISSING_BYTES);
-    assert!(fs::read_to_string(archive).unwrap().starts_with(&first));
+    assert_eq!(fs::read_dir(&archive).unwrap().count(), 1);
+    assert_eq!(
+        fs::read_to_string(archive.join("42-10.jsonl")).unwrap(),
+        first
+    );
 }

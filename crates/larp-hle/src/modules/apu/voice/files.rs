@@ -187,7 +187,7 @@ pub(super) fn reload(dir: &Path, active: &Book) -> io::Result<Book> {
     Ok(book)
 }
 
-pub(super) const MISSING_BYTES: u64 = 2 << 20;
+pub(super) const LOG_BYTES: u64 = 2 << 20;
 
 // PID alone may be recycled. Use the same timestamp for the whole process.
 pub(super) fn session_ms() -> u64 {
@@ -215,26 +215,17 @@ fn append(dir: &Path, name: &str, mut record: Vec<u8>) -> io::Result<()> {
 }
 
 fn write_record(dir: &Path, name: &str, path: &Path, record: &[u8]) -> io::Result<()> {
+    check(record.len() as u64 <= LOG_BYTES, "oversize voice record")?;
     let mut file = fs::OpenOptions::new()
         .create(true)
         .append(true)
         .open(path)?;
-    if file.metadata()?.len() > MISSING_BYTES - record.len() as u64 {
+    let len = file.metadata()?.len();
+    check(len <= LOG_BYTES, "oversize voice log")?;
+    if len > LOG_BYTES - record.len() as u64 {
         drop(file);
         let old = dir.join(format!("{name}.1.jsonl"));
-        // Only missing lines need permanent history while Studio is offline.
-        // The much busier playback diagnostics retain their bounded rotation.
-        if name == "missing" && old.try_exists()? {
-            let archive = dir.join("missing-archive");
-            fs::create_dir_all(&archive)?;
-            let stamp = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_nanos();
-            let dest = archive.join(format!("{}-{stamp}.jsonl", std::process::id()));
-            check(!dest.try_exists()?, "voice archive conflict")?;
-            fs::rename(&old, dest)?;
-        }
+        // Keep one previous segment per log. Leave old Studio archives alone.
         fs::rename(path, old)?;
         file = fs::OpenOptions::new()
             .create(true)
@@ -371,13 +362,17 @@ fn revision(dir: &Path, file: &str) -> io::Result<Revision> {
     }
 }
 
-pub(super) fn preload(dir: std::path::PathBuf) -> io::Result<Arc<Bridge>> {
+pub(super) fn preload(dir: std::path::PathBuf, logs: bool) -> io::Result<Arc<Bridge>> {
     check(
         dir.is_absolute() && larp_core::ensure_outside_repo(&dir).is_ok(),
         "voice directory must be absolute and outside the checkout",
     )?;
     let stamp = revision(&dir, "current.json")?;
-    let global_stamp = revision(&dir, global::FILE).unwrap_or_default();
+    let global_stamp = if logs {
+        revision(&dir, global::FILE).unwrap_or_default()
+    } else {
+        None
+    };
     let book = if stamp.is_some() {
         load(&dir)?
     } else {
@@ -401,6 +396,7 @@ pub(super) fn preload(dir: std::path::PathBuf) -> io::Result<Arc<Bridge>> {
         "voice catalogue changed during startup",
     )?;
     tracing::info!(
+        logs,
         lines = book.0.len(),
         anchors = book.1.len(),
         global_lines = index.lines,
@@ -415,6 +411,7 @@ pub(super) fn preload(dir: std::path::PathBuf) -> io::Result<Arc<Bridge>> {
         },
         stamp,
         global_stamp,
+        logs,
     )
 }
 
@@ -423,11 +420,12 @@ fn spawn(
     edition: Edition,
     stamp: Revision,
     global_stamp: Revision,
+    logs: bool,
 ) -> io::Result<Arc<Bridge>> {
     let (events, rx) = mpsc::sync_channel(1024);
     let bridge = Arc::new(Bridge {
         book: RwLock::new(edition),
-        events,
+        events: logs.then_some(events),
         totals: Totals::default(),
     });
     // The bridge owns the sending end. Avoid keeping our own receiver
@@ -450,10 +448,14 @@ fn spawn(
                             (edition.index.lines, edition.index.pairs),
                         )
                     };
-                    if let Err(error) =
-                        report_to(&dir, &active, &mut retired, &worker.totals, counts)
-                    {
-                        tracing::warn!(%error, "cannot append voice playback");
+                    if logs {
+                        if let Err(error) =
+                            report_to(&dir, &active, &mut retired, &worker.totals, counts)
+                        {
+                            tracing::warn!(%error, "cannot append voice playback");
+                        }
+                    } else {
+                        retired.retain(|book| Arc::strong_count(book) > 1);
                     }
                     let current = revision(&dir, "current.json").unwrap_or(previous);
                     if current != previous && retired.len() < 2 {
@@ -479,8 +481,10 @@ fn spawn(
                         }
                         previous = current;
                     }
-                    let current = revision(&dir, global::FILE).unwrap_or(last_global);
-                    if current != last_global {
+                    if logs
+                        && let Ok(current) = revision(&dir, global::FILE)
+                        && current != last_global
+                    {
                         let updated = if current.is_some() {
                             global::Index::load(&dir)
                         } else {
@@ -506,7 +510,10 @@ fn spawn(
                     next = Instant::now() + Duration::from_millis(500);
                 }
                 drop(worker);
-                if let Ok(hit) = rx.recv_timeout(next.saturating_duration_since(Instant::now())) {
+                let timeout = next.saturating_duration_since(Instant::now());
+                if !logs {
+                    std::thread::sleep(timeout);
+                } else if let Ok(hit) = rx.recv_timeout(timeout) {
                     seq = seq.wrapping_add(1);
                     if let Err(error) = event(&dir, hit, seq) {
                         tracing::warn!(%error, "cannot publish voice event");

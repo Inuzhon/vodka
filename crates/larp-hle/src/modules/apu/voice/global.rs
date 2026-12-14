@@ -167,6 +167,7 @@ impl Detector {
         packet: Packet,
         size: usize,
     ) {
+        let Some(events) = &bridge.events else { return };
         // Count even short packets between anchors to preserve line origin.
         self.number = self.number.wrapping_add(1);
         if size < 16 || packet.frames != 960 || edition.index.pairs == 0 {
@@ -195,8 +196,7 @@ impl Detector {
         // Registered lines, including ones without a take, already emit
         // their own events. Do not mask a later anchor if the queue was full.
         if edition.active.2.ids.contains(&id)
-            || bridge
-                .events
+            || events
                 .try_send(Hit {
                     id,
                     replaced: false,

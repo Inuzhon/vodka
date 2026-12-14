@@ -102,7 +102,7 @@ fn bridge(book: Book) -> Bridge {
             active: Arc::new(book),
             ..Default::default()
         }),
-        events: mpsc::sync_channel(4).0,
+        events: Some(mpsc::sync_channel(4).0),
         totals: Default::default(),
     }
 }

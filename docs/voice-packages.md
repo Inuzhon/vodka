@@ -4,7 +4,7 @@ VODKA can play a local voice package with either Opus backend. Playback is off b
 
 ## Use a package
 
-1. Extract a trusted package to a dedicated, writable folder outside the source checkout. Find the folder containing `current.json`.
+1. Extract a trusted package to a dedicated folder outside the source checkout. Find the folder containing `current.json`. Read-only access is enough for playback.
 2. From the extracted VODKA release folder, set the path in PowerShell before starting the game. For a package in a sibling folder named `dialogue`, use the following command.
 
    ```powershell
@@ -41,7 +41,11 @@ Write immutable WAVs and the index first, then atomically replace `current.json`
 
 For authors, the [v2 reader](../crates/larp-hle/src/modules/apu/voice/binary.rs) and [synthetic package builder](../crates/larp-hle/src/modules/apu/voice/binary/tests.rs) describe the binary layout. The reader also supports editable v1 catalogues. Each entry contains an ID, a frame count, a pre-skip, ordered packet hashes and durations, and an optional take digest. An optional `stream.json` snapshot is used only when its source digest matches the editable catalogue.
 
-The package directory also receives `last.json`, `playback.jsonl` and `missing.jsonl`. Playback logs rotate. Older missing-line logs accumulate in `missing-archive`. Keep these local if sharing a package. A playback counter measures decoded frames before the game's mixer.
+## Collect missing lines
+
+With `LARP_VOICE_DIR`, VODKA reads the pack without writing to it by default. To collect missing lines, use a writable copy and set `$env:LARP_VOICE_LOGS = '1'` before launch. Existing Voice Studio sessions using only `VICTORY_VOICE_DIR` keep logging by default. Set `$env:LARP_VOICE_LOGS = '0'` to disable logging in either mode.
+
+VODKA updates `last.json` and keeps the current and previous segments of both `playback.jsonl` and `missing.jsonl`. Each segment holds up to 2 MiB. Copy the logs elsewhere before the next rotation if you need a longer history. Existing `missing-archive` folders stay untouched. Keep logs local when sharing a pack. Playback counters measure decoded frames before the game's mixer.
 
 ## Verify without the game
 

@@ -370,13 +370,50 @@ fn reload_shares_validated_pcm_only() {
 }
 
 #[test]
+fn playback_only_reloads_without_creating_any_journals() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    fs::create_dir(dir.join("takes")).unwrap();
+    let [a, b, _] = packets();
+    publish(dir, &a, &b, Some(16384));
+    let bridge = files::preload(dir.to_owned(), false).unwrap();
+    assert!(bridge.events.is_none());
+    let audio = Audio::new(Some(Arc::clone(&bridge)), false, 1, false);
+    audio.activate(0, 1);
+    // Cross the two-retired-editions limit. Even without reports, the
+    // publisher must release unpinned books and continue accepting changes.
+    for next in [None, Some(-16384), Some(16384)] {
+        let current = bridge.book.read().unwrap().active.0[0]
+            .samples
+            .as_ref()
+            .map(|pcm| pcm[0]);
+        audio.play(&a);
+        let tail = audio.play(&b);
+        if let Some(value) = current {
+            assert_eq!(tail, f32::from(value) / 32768.);
+        } else {
+            assert!(tail.abs() < 0.3);
+        }
+        publish(dir, &a, &b, next);
+        wait_for(|| {
+            bridge.book.read().unwrap().active.0[0]
+                .samples
+                .as_ref()
+                .map(|pcm| pcm[0])
+                == next
+        });
+        assert_eq!(fs::read_dir(dir).unwrap().count(), 2);
+    }
+}
+
+#[test]
 fn publication_while_playing_pins_the_take_then_switches_and_restores_original() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
     fs::create_dir(dir.join("takes")).unwrap();
     let [a, b, _] = packets();
     publish(dir, &a, &b, Some(16384));
-    let bridge = files::preload(dir.to_owned()).unwrap();
+    let bridge = files::preload(dir.to_owned(), true).unwrap();
     let audio = Audio::new(Some(Arc::clone(&bridge)), false, 1, false);
     audio.activate(0, 1);
     audio.play(&a);

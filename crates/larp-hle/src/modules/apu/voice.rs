@@ -31,13 +31,16 @@ mod tests;
 static LIVE: OnceLock<Arc<Bridge>> = OnceLock::new();
 
 pub(super) fn prepare() -> std::io::Result<()> {
-    let Some(dir) =
-        std::env::var_os("LARP_VOICE_DIR").or_else(|| std::env::var_os("VICTORY_VOICE_DIR"))
-    else {
+    let package = std::env::var_os("LARP_VOICE_DIR");
+    let studio = package.is_none();
+    let Some(dir) = package.or_else(|| std::env::var_os("VICTORY_VOICE_DIR")) else {
         return Ok(());
     };
     if LIVE.get().is_none() {
-        let ready = files::preload(dir.into())?;
+        // A distributed pack needs no writes. Existing Studio sessions use
+        // the missing-line journal to build their translation queue.
+        let logs = std::env::var_os("LARP_VOICE_LOGS").map_or(studio, |v| v == "1");
+        let ready = files::preload(dir.into(), logs)?;
         LIVE.set(ready)
             .map_err(|_| std::io::Error::other("audio already active"))?;
     }
@@ -50,7 +53,7 @@ pub(super) fn connect() -> Option<Arc<Bridge>> {
 
 pub(super) struct Bridge {
     book: RwLock<Edition>,
-    events: SyncSender<Hit>,
+    events: Option<SyncSender<Hit>>,
     totals: Totals,
 }
 
@@ -162,15 +165,20 @@ impl Cursor {
         pcm: &mut [f32],
         channels: usize,
     ) {
-        if channels == 1 {
-            bridge.totals.mono.fetch_add(1, Relaxed);
+        let counter = if channels == 1 {
+            &bridge.totals.mono
         } else if bytes.first().is_some_and(|toc| toc & 4 == 0) {
             // A mono Opus packet may be decoded to two output channels.
-            bridge.totals.dual.fetch_add(1, Relaxed);
+            &bridge.totals.dual
         } else {
-            bridge.totals.stereo.fetch_add(1, Relaxed);
+            if bridge.events.is_some() {
+                bridge.totals.stereo.fetch_add(1, Relaxed);
+            }
             self.reset();
             return;
+        };
+        if bridge.events.is_some() {
+            counter.fetch_add(1, Relaxed);
         }
         self.receive_channels(bridge, bytes, pcm, channels);
     }
@@ -300,11 +308,13 @@ impl Cursor {
             if point.line != start || point.index <= self.index {
                 return false;
             }
-            let stats = &window[0].stats;
-            stats
-                .skipped
-                .fetch_add((point.offset - self.offset) as u64, Relaxed);
-            stats.start(point.offset.saturating_sub(window[0].skip), None);
+            if bridge.events.is_some() {
+                let stats = &window[0].stats;
+                stats
+                    .skipped
+                    .fetch_add((point.offset - self.offset) as u64, Relaxed);
+                stats.start(point.offset.saturating_sub(window[0].skip), None);
+            }
             self.index = point.index;
             self.offset = point.offset;
         } else {
@@ -350,8 +360,10 @@ impl Cursor {
             let blend = starting && (!line.scene || self.probe.is_some());
             let mut play = |data: &[i16]| {
                 let n = data.len();
-                line.stats.position.store((src + n) as u64, Relaxed);
-                line.stats.samples.fetch_add(n as u64, Relaxed);
+                if bridge.events.is_some() {
+                    line.stats.position.store((src + n) as u64, Relaxed);
+                    line.stats.samples.fetch_add(n as u64, Relaxed);
+                }
                 // Blend into the replacement waveform over two milliseconds.
                 for (i, (out, sample)) in pcm[dst * channels..]
                     .chunks_exact_mut(channels)
@@ -379,17 +391,17 @@ impl Cursor {
                 replaced = clip.read(src, n, play);
                 // Never resume the replacement halfway through a continuous line.
                 self.fallback = !replaced;
-                if self.fallback {
+                if self.fallback && bridge.events.is_some() {
                     line.stats.missed_at.store(src as u64 + 1, Relaxed);
                 }
             }
         }
-        if starting {
+        if starting && let Some(events) = &bridge.events {
             let first = line
                 .stats
                 .start(offset.saturating_sub(line.skip), self.probe.take());
             if !line.scene || first {
-                let _ = bridge.events.try_send(Hit {
+                let _ = events.try_send(Hit {
                     id: line.id,
                     replaced,
                 });
