@@ -93,7 +93,7 @@ pub(super) fn open(dir: &Path, json: &[u8]) -> io::Result<Option<Book>> {
     check(
         (1..=200_000).contains(&count)
             && (count..=32_000_000).contains(&packets_left)
-            && packets_left <= count * files::MAX_PACKETS,
+            && packets_left as u64 <= count as u64 * files::MAX_PACKETS as u64,
         "bad catalogue counts",
     )?;
     // Each line contributes 56 fixed bytes, each packet 34. Only whole
@@ -129,7 +129,8 @@ pub(super) fn open(dir: &Path, json: &[u8]) -> io::Result<Option<Book>> {
         )?;
         files::extent(samples, skip, n)?;
         check(
-            (n + remaining..=n + remaining * files::MAX_PACKETS).contains(&packets_left),
+            packets_left >= n + remaining
+                && (packets_left - n) as u64 <= remaining as u64 * files::MAX_PACKETS as u64,
             "inconsistent voice packet count",
         )?;
         packets_left -= n;

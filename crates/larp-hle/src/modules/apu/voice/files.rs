@@ -3,6 +3,8 @@
 //! alive here so a decoder dropping its cursor does not free a large book.
 //! Copyright (C) 2026 the VIctory contributors. GPL-3.0-or-later.
 use super::{Book, Bridge, Edition, Hit, Line, Packet, Relaxed, Totals, binary, global, stream};
+mod access;
+use access::Access;
 use serde::Deserialize;
 use std::{
     collections::{HashMap, HashSet},
@@ -73,12 +75,11 @@ fn regular(path: &Path) -> io::Result<fs::Metadata> {
 }
 
 pub(super) fn open(path: &Path) -> io::Result<fs::File> {
-    regular(path)?;
-    fs::File::open(path)
+    access::open(path, Access::Read)
 }
 
 fn log_exists(path: &Path) -> io::Result<bool> {
-    match regular(path) {
+    match open(path) {
         Ok(_) => Ok(true),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
         Err(e) => Err(e),
@@ -86,11 +87,15 @@ fn log_exists(path: &Path) -> io::Result<bool> {
 }
 
 pub(super) fn read(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
-    let file = open(path)?;
+    bounded(open(path)?, limit)
+}
+
+fn bounded(file: fs::File, limit: u64) -> io::Result<Vec<u8>> {
     let meta = file.metadata()?;
     check(meta.is_file() && meta.len() <= limit, "oversize file")?;
     let mut bytes = Vec::with_capacity(meta.len() as usize);
-    file.take(limit + 1).read_to_end(&mut bytes)?;
+    file.take(meta.len().saturating_add(1))
+        .read_to_end(&mut bytes)?;
     check(bytes.len() as u64 == meta.len(), "file changed")?;
     Ok(bytes)
 }
@@ -126,7 +131,8 @@ pub(super) fn take(dir: &Path, key: &str, count: usize) -> io::Result<Vec<i16>> 
         "bad take id or length",
     )?;
     let size = 44 + 2 * count;
-    let bytes = read(&dir.join("takes").join(format!("{key}.wav")), size as u64)?;
+    let path = dir.join("takes").join(format!("{key}.wav"));
+    let bytes = bounded(access::open(&path, Access::Take)?, size as u64)?;
     check(
         bytes.len() == size && blake3::hash(&bytes).to_hex().as_str() == key,
         "take checksum",
@@ -312,18 +318,8 @@ fn append(dir: &Path, name: &str, mut record: Vec<u8>) -> io::Result<()> {
     let path = dir.join(format!("{name}.jsonl"));
     record.push(b'\n');
     check(record.len() as u64 <= LOG_BYTES, "oversize voice record")?;
-    let mut opts = fs::OpenOptions::new();
-    opts.append(true).create_new(!log_exists(&path)?);
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
-        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
-        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
-    }
-    let mut file = opts.open(&path)?;
-    let meta = file.metadata()?;
-    check(meta.is_file() && plain(&meta), "invalid voice log")?;
-    let len = meta.len();
+    let mut file = access::open(&path, Access::Append)?;
+    let len = file.metadata()?.len();
     check(len <= LOG_BYTES, "oversize voice log")?;
     if len > LOG_BYTES - record.len() as u64 {
         drop(file);

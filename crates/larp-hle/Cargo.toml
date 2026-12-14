@@ -57,6 +57,13 @@ windows-sys = { workspace = true, features = [
     "Win32_UI_WindowsAndMessaging",
 ] }
 
+# Reuse the handle and directory APIs already locked for walkdir and tempfile.
+[target.'cfg(windows)'.dependencies]
+winapi-util.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+rustix.workspace = true
+
 [dev-dependencies]
 tempfile.workspace = true
 

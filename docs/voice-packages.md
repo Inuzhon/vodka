@@ -18,11 +18,15 @@ VODKA can play a local voice package with either Opus backend. Playback is off b
    Remove-Item Env:LARP_VOICE_DIR, Env:VICTORY_VOICE_DIR -ErrorAction SilentlyContinue
    ```
 
-The package reader uses local files only. No plugin, editor or network service is required. Use ordinary files and directories inside the pack. The reader rejects symbolic links and Windows junctions for pack files and their containing directories. Only use packs you trust. An invalid initial catalogue produces a warning and leaves the original audio available.
+The package reader uses local files only. No plugin, editor or network service is required. Choose a trusted directory and keep it under your control. An invalid initial catalogue produces a warning and leaves the original audio available.
+
+Use ordinary local files and directories inside the pack. The reader refuses symbolic links, Windows junctions and other reparse points, including cloud placeholders. If a cloud provider keeps reparse points on downloaded files, copy the pack outside the sync folder. Descriptors, indexes and journals must have a single hard link. Voice Studio can share immutable WAVs between editions using hard links. VODKA reads those WAVs only after checking the handle and accepts the samples only after checking their size, full BLAKE3 digest and audio format. The reader does not sandbox a hostile publisher or prevent changes to the trusted root.
 
 ## What plays
 
 The decoder continues to process the original Opus packets. A unique match selects the replacement before the title trims frames or splits channels. Ordinary lines need a matching prefix. Scene tracks also support entry at distinctive packets partway through a line. Shared silence, ambiguous transitions and trailing padding are poor evidence for starting a new line.
+
+In an identified ordinary line, the title can omit copies of the 20 ms Opus silence packet. After two matching copies the decoder can skip up to 400 ms of the same silence if the next distinct packet matches exactly. A new line still needs its prefix. With diagnostics enabled, `skipped_frames` counts omitted source frames. A disk miss has a separate `last_stream_miss_frame` field.
 
 The streaming index keeps up to 80 ms of each recording in memory. A background worker fetches and verifies the rest. The full-recording cache is limited to 128 MiB per loaded edition. Packet tables, resident intros and any pinned previous editions use additional memory.
 
@@ -38,7 +42,9 @@ $env:LARP_VOICE_PRELOAD_MIB = '2048'
 
 VODKA verifies and loads all takes before making the edition available. A recognized, unambiguous scene seek can then use the replacement from its first packet. Startup and updates take longer. If a streamed pack exceeds the budget, the entire pack stays in streaming mode. A bad WAV or mismatched intro rejects the requested preload. The previous edition stays active on a failed update.
 
-The setting accepts 0 through 2048 MiB. Zero or unset keeps normal streaming behavior, including the existing 128 MiB threshold for small editable v1 packs. The budget covers PCM only. Indexes, temporary buffers and older editions still playing can use additional memory. Unchanged recordings share memory across preloaded editions.
+The setting accepts 0 through 2048 MiB. Zero or unset keeps normal streaming behavior, including the existing 128 MiB threshold for small editable v1 packs. The budget applies to PCM **per edition**. A new edition can coexist with two older editions while lines finish. At 2048 MiB that can mean **6 GiB of PCM**, plus indexes, intros and temporary buffers. Unchanged recordings can share memory. Publication waits when both retired slots are in use.
+
+Initial preload delays startup while VODKA reads and verifies the WAVs. A live update performs that work on the publisher thread. Existing playback continues using the previous edition during verification. Leave preloading off for frequent edits or when memory is tight.
 
 ## Package layout
 

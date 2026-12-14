@@ -67,9 +67,11 @@ fn cached_snapshot_cannot_override_newer_edits() {
 }
 
 #[test]
-#[cfg(windows)]
-#[ignore = "Creating Windows symlinks needs Developer Mode or elevated privileges"]
+#[cfg(any(windows, unix))]
 fn rejects_linked_files_and_subdirectories() {
+    #[cfg(unix)]
+    use std::os::unix::fs::{symlink as symlink_dir, symlink as symlink_file};
+    #[cfg(windows)]
     use std::os::windows::fs::{symlink_dir, symlink_file};
 
     let tmp = tempfile::tempdir().unwrap();
@@ -82,7 +84,14 @@ fn rejects_linked_files_and_subdirectories() {
     let target = external.path().join("target");
     let descriptor = dir.join("current.json");
     fs::rename(&descriptor, &target).unwrap();
-    symlink_file(&target, &descriptor).unwrap();
+    if let Err(error) = symlink_file(&target, &descriptor) {
+        #[cfg(windows)]
+        if error.raw_os_error() == Some(1314) {
+            eprintln!("Windows needs Developer Mode or symlink creation privileges");
+            return;
+        }
+        panic!("creating a test symlink: {error}");
+    }
     assert!(files::load(dir).is_err());
     fs::remove_file(&descriptor).unwrap();
     fs::rename(&target, &descriptor).unwrap();
@@ -112,6 +121,43 @@ fn rejects_linked_files_and_subdirectories() {
     assert_eq!(fs::read(&target).unwrap(), original);
     assert!(!absent.exists());
     assert!(dir.join("last.json").is_symlink());
+}
+
+#[test]
+fn rejects_oversize_reads_and_hard_linked_descriptors_and_journals() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let bytes = b"unchanged";
+    let path = dir.join("original");
+    fs::write(&path, bytes).unwrap();
+    assert_eq!(files::read(&path, bytes.len() as u64).unwrap(), bytes);
+    assert!(files::read(&path, bytes.len() as u64 - 1).is_err());
+    let alias = dir.join("missing.jsonl");
+    fs::hard_link(&path, &alias).unwrap();
+    assert!(files::read(&alias, 1024).is_err());
+    let hit = super::super::Hit {
+        id: [b'a'; 24],
+        replaced: false,
+    };
+    files::event(dir, hit, 1).unwrap();
+    assert_eq!(fs::read(&path).unwrap(), bytes);
+    assert_eq!(fs::read(&alias).unwrap(), bytes);
+}
+
+#[test]
+fn shared_wavs_still_require_the_exact_digest() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let data = catalogue(dir);
+    let key = blake3::Hash::from_bytes(data[40..72].try_into().unwrap()).to_hex();
+    let path = dir.join(format!("takes/{key}.wav"));
+    let alias = dir.join("other-pack.wav");
+    fs::hard_link(&path, &alias).unwrap();
+    assert!(files::take(dir, &key, 8 * 960).is_ok());
+    let mut wav = fs::read(&alias).unwrap();
+    wav[44] ^= 1;
+    fs::write(&alias, wav).unwrap();
+    assert!(files::take(dir, &key, 8 * 960).is_err());
 }
 
 #[test]
