@@ -19,6 +19,8 @@ larp-opus.workspace = true
 opus-pure.workspace = true
 zlib-rs.workspace = true
 blake3.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 tracing.workspace = true
 larp-tracy.workspace = true
 # DualSense audio haptics (`gameinput/haptics.rs`, from larpcity/larp).
@@ -54,6 +56,9 @@ windows-sys = { workspace = true, features = [
     "Win32_UI_Input_XboxController",
     "Win32_UI_WindowsAndMessaging",
 ] }
+
+[dev-dependencies]
+tempfile.workspace = true
 
 [features]
 # Debugging switches (scripted keys and the like).
