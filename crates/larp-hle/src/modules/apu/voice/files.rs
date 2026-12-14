@@ -44,8 +44,47 @@ pub(super) fn check(ok: bool, msg: &'static str) -> io::Result<()> {
     }
 }
 
+fn plain(meta: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return false; // Includes directory junctions.
+        }
+    }
+    !meta.is_symlink()
+}
+
+// The user selects a trusted root. Pack files are either directly inside
+// it or one level below it in takes/ or indices/. Check both components
+// before opening, including dangling links that look absent to exists().
+fn regular(path: &Path) -> io::Result<fs::Metadata> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| io::Error::other("missing voice directory"))?;
+    let dir = fs::symlink_metadata(parent)?;
+    check(dir.is_dir() && plain(&dir), "invalid voice directory")?;
+    let meta = fs::symlink_metadata(path)?;
+    check(meta.is_file() && plain(&meta), "invalid voice file")?;
+    Ok(meta)
+}
+
+pub(super) fn open(path: &Path) -> io::Result<fs::File> {
+    regular(path)?;
+    fs::File::open(path)
+}
+
+fn log_exists(path: &Path) -> io::Result<bool> {
+    match regular(path) {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
 pub(super) fn read(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
-    let file = fs::File::open(path)?;
+    let file = open(path)?;
     let meta = file.metadata()?;
     check(meta.is_file() && meta.len() <= limit, "oversize file")?;
     let mut bytes = Vec::with_capacity(meta.len() as usize);
@@ -211,28 +250,29 @@ fn missing(dir: &Path, hit: Hit, seq: u64, millis: u128) -> io::Result<()> {
 fn append(dir: &Path, name: &str, mut record: Vec<u8>) -> io::Result<()> {
     let path = dir.join(format!("{name}.jsonl"));
     record.push(b'\n');
-    write_record(dir, name, &path, &record)
-}
-
-fn write_record(dir: &Path, name: &str, path: &Path, record: &[u8]) -> io::Result<()> {
     check(record.len() as u64 <= LOG_BYTES, "oversize voice record")?;
-    let mut file = fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)?;
-    let len = file.metadata()?.len();
+    let mut opts = fs::OpenOptions::new();
+    opts.append(true).create_new(!log_exists(&path)?);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let mut file = opts.open(&path)?;
+    let meta = file.metadata()?;
+    check(meta.is_file() && plain(&meta), "invalid voice log")?;
+    let len = meta.len();
     check(len <= LOG_BYTES, "oversize voice log")?;
     if len > LOG_BYTES - record.len() as u64 {
         drop(file);
         let old = dir.join(format!("{name}.1.jsonl"));
+        log_exists(&old)?;
         // Keep one previous segment per log. Leave old Studio archives alone.
-        fs::rename(path, old)?;
-        file = fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(path)?;
+        fs::rename(&path, old)?;
+        file = fs::File::create_new(path)?;
     }
-    file.write_all(record)
+    file.write_all(&record)
 }
 
 // Keep a bounded record of decoded audio, even when the last event was
@@ -341,6 +381,7 @@ pub(super) fn event(dir: &Path, hit: Hit, seq: u64) -> io::Result<()> {
     let json = serde_json::json!({
         "id": String::from_utf8_lossy(&hit.id), "seq": seq, "at_ms": millis, "replaced": hit.replaced
     });
+    log_exists(&dir.join(name))?;
     let tmp = dir.join(format!(".{name}.{}.{}.tmp", std::process::id(), seq));
     let mut file = fs::File::create_new(&tmp)?;
     let result = file.write_all(json.to_string().as_bytes());
@@ -355,7 +396,7 @@ pub(super) fn event(dir: &Path, hit: Hit, seq: u64) -> io::Result<()> {
 type Revision = Option<(SystemTime, u64)>;
 
 fn revision(dir: &Path, file: &str) -> io::Result<Revision> {
-    match fs::metadata(dir.join(file)) {
+    match regular(&dir.join(file)) {
         Ok(m) => Ok(Some((m.modified()?, m.len()))),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e),
@@ -367,6 +408,7 @@ pub(super) fn preload(dir: std::path::PathBuf, logs: bool) -> io::Result<Arc<Bri
         dir.is_absolute() && larp_core::ensure_outside_repo(&dir).is_ok(),
         "voice directory must be absolute and outside the checkout",
     )?;
+    let dir = fs::canonicalize(dir)?;
     let stamp = revision(&dir, "current.json")?;
     let global_stamp = if logs {
         revision(&dir, global::FILE).unwrap_or_default()

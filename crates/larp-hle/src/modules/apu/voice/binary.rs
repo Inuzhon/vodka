@@ -72,7 +72,7 @@ pub(super) fn open(dir: &Path, json: &[u8]) -> io::Result<Option<Book>> {
         expected.to_hex().as_str() == name,
         "noncanonical streaming catalogue id",
     )?;
-    let file = File::open(dir.join("indices").join(format!("{name}.bin")))?;
+    let file = super::files::open(&dir.join("indices").join(format!("{name}.bin")))?;
     let meta = file.metadata()?;
     check(
         meta.is_file() && (16..=LIMIT).contains(&meta.len()),

@@ -18,7 +18,7 @@ VODKA can play a local voice package with either Opus backend. Playback is off b
    Remove-Item Env:LARP_VOICE_DIR, Env:VICTORY_VOICE_DIR -ErrorAction SilentlyContinue
    ```
 
-The package reader uses local files only. No plugin, editor or network service is required. An invalid initial catalogue produces a warning and leaves the original audio available.
+The package reader uses local files only. No plugin, editor or network service is required. Use ordinary files and directories inside the pack. The reader rejects symbolic links and Windows junctions for pack files and their containing directories. Only use packs you trust. An invalid initial catalogue produces a warning and leaves the original audio available.
 
 ## What plays
 

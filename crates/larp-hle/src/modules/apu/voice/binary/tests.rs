@@ -67,6 +67,54 @@ fn cached_snapshot_cannot_override_newer_edits() {
 }
 
 #[test]
+#[cfg(windows)]
+#[ignore = "Creating Windows symlinks needs Developer Mode or elevated privileges"]
+fn rejects_linked_files_and_subdirectories() {
+    use std::os::windows::fs::{symlink_dir, symlink_file};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let data = catalogue(dir);
+    publish(dir, &data);
+    assert!(files::load(dir).is_ok());
+
+    let external = tempfile::tempdir().unwrap();
+    let target = external.path().join("target");
+    let descriptor = dir.join("current.json");
+    fs::rename(&descriptor, &target).unwrap();
+    symlink_file(&target, &descriptor).unwrap();
+    assert!(files::load(dir).is_err());
+    fs::remove_file(&descriptor).unwrap();
+    fs::rename(&target, &descriptor).unwrap();
+
+    let indices = dir.join("indices");
+    let moved = external.path().join("indices");
+    fs::rename(&indices, &moved).unwrap();
+    symlink_dir(&moved, &indices).unwrap();
+    assert!(files::load(dir).is_err());
+
+    let take = blake3::Hash::from_bytes(data[40..72].try_into().unwrap()).to_hex();
+    let wav = dir.join("takes").join(format!("{take}.wav"));
+    fs::rename(&wav, &target).unwrap();
+    symlink_file(&target, &wav).unwrap();
+    assert!(files::take(dir, &take, 8 * 960).is_err());
+
+    // Both an existing destination and a dangling link must stay untouched.
+    let original = fs::read(&target).unwrap();
+    symlink_file(&target, dir.join("missing.jsonl")).unwrap();
+    let absent = external.path().join("absent");
+    symlink_file(&absent, dir.join("last.json")).unwrap();
+    let hit = super::super::Hit {
+        id: [b'a'; 24],
+        replaced: false,
+    };
+    assert!(files::event(dir, hit, 1).is_err());
+    assert_eq!(fs::read(&target).unwrap(), original);
+    assert!(!absent.exists());
+    assert!(dir.join("last.json").is_symlink());
+}
+
+#[test]
 fn rejects_malformed_and_rewritten_indexes() {
     let temp = tempfile::tempdir().unwrap();
     let dir = temp.path();
