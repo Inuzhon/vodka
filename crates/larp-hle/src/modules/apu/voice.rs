@@ -118,7 +118,7 @@ impl Line {
             || next.frames != 960
             || index < 2
             || self.packets[index - 2..index] != [pause; 2]
-            || pause.hash != *blake3::hash(&[0xf8, 0xff, 0xfe]).as_bytes()
+            || !anchors::silent(&pause)
         {
             return None;
         }
@@ -133,6 +133,10 @@ impl Line {
 
 #[derive(Default)]
 struct Stats {
+    // A one-shot continuation across XApu cursor resets. Only a successful
+    // replacement can arm it. It is local to the immutable edition and
+    // independent of whether the optional journals are enabled.
+    pause: AtomicU64,
     samples: AtomicU64,
     starts: AtomicU64,
     // Last start and optional earlier cold probe, both one-based PCM frames.
@@ -266,6 +270,28 @@ impl Cursor {
         {
             let line = &current.0[p.line];
             let next = p.offset + packet.frames;
+            if !line.scene {
+                let at = line.stats.pause.load(Relaxed);
+                // Require a previously played prefix, a short forward jump
+                // and two contiguous packets. Never use silence as a start.
+                if at == 0
+                    || p.offset < at as usize
+                    || p.offset - at as usize > 20 * 960
+                    || next >= line.end
+                    || line
+                        .stats
+                        .pause
+                        .compare_exchange(at, 0, Relaxed, Relaxed)
+                        .is_err()
+                {
+                    return;
+                }
+                self.candidates = p.line..p.line + 1;
+                self.index = p.index + 1;
+                self.offset = next;
+                self.book = Some(Arc::clone(current));
+                return;
+            }
             // A 20 ms transition into silence can occur in unlisted speech
             // even if its first packet is unique in this catalogue. A shared
             // second packet cannot confirm that entry. Check only fresh
@@ -430,6 +456,20 @@ impl Cursor {
                 if self.fallback && bridge.events.is_some() {
                     line.stats.missed_at.store(src as u64 + 1, Relaxed);
                 }
+            }
+        }
+        if !line.scene && self.identified {
+            if replaced
+                && self.index >= 2
+                && size == 3
+                && anchors::silent(&packet)
+                && line.packets[self.index - 2] == packet
+            {
+                line.stats.pause.store(self.offset as u64, Relaxed);
+            } else if starting
+                || (self.index >= 2 && anchors::silent(&line.packets[self.index - 2]))
+            {
+                line.stats.pause.store(0, Relaxed);
             }
         }
         if starting && let Some(events) = &bridge.events {

@@ -43,6 +43,15 @@ fn standalone_follows_a_shortened_opus_pause_only_on_an_identified_cursor() {
         play(&mut c, bytes);
     }
     assert_eq!(play(&mut c, &[4; 32]), [-1.; 960]); // not the next distinct packet
+    for bytes in [&[1; 32][..], &[2; 32], pause, pause, pause] {
+        play(&mut c, bytes);
+    }
+    c.reset();
+    assert_eq!(play(&mut c, &[3; 32]), [-1.; 960]);
+    assert_eq!(play(&mut c, &[4; 32])[959], (9. * 960. - 313.) / 32768.);
+    c.reset();
+    assert_eq!(play(&mut c, &[3; 32]), [-1.; 960]);
+    assert_eq!(play(&mut c, &[4; 32]), [-1.; 960]);
 }
 
 #[test]

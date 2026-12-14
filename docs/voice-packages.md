@@ -26,7 +26,9 @@ Use ordinary local files and directories inside the pack. The reader refuses sym
 
 The decoder continues to process the original Opus packets. A unique match selects the replacement before the title trims frames or splits channels. Ordinary lines need a matching prefix. Scene tracks also support entry at distinctive packets partway through a line. Shared silence, ambiguous transitions and trailing padding are poor evidence for starting a new line.
 
-In an identified ordinary line, the title can omit copies of the 20 ms Opus silence packet. After two matching copies the decoder can skip up to 400 ms of the same silence if the next distinct packet matches exactly. A new line still needs its prefix. With diagnostics enabled, `skipped_frames` counts omitted source frames. A disk miss has a separate `last_stream_miss_frame` field.
+In an identified ordinary line, the title can omit copies of the 20 ms Opus silence packet. After two matching copies the decoder can skip up to 400 ms of the same silence if the next distinct packet matches exactly. If the decoder resets during that pause, a previously played replacement can resume once in the same edition. A unique packet just after the pause must be within 400 ms of the last played position and the next packet must confirm it. Silence alone cannot start a replacement.
+
+With diagnostics enabled, `skipped_frames` counts omitted source frames on a continuing decoder. A new decoder reports its own start position. A disk miss has a separate `last_stream_miss_frame` field.
 
 The streaming index keeps up to 80 ms of each recording in memory. A background worker fetches and verifies the rest. The full-recording cache is limited to 128 MiB per loaded edition. Packet tables, resident intros and any pinned previous editions use additional memory.
 

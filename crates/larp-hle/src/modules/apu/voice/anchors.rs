@@ -15,6 +15,20 @@ const BUCKETS: usize = 1 << 16;
 // per line. All line indices and the total packet count also fit in u32.
 const EXCLUDED: u32 = u32::MAX;
 
+pub(super) fn silent(packet: &Packet) -> bool {
+    static SILENCE: std::sync::LazyLock<[u8; 32]> =
+        std::sync::LazyLock::new(|| *blake3::hash(&[0xf8, 0xff, 0xfe]).as_bytes());
+    packet.frames == 960 && packet.hash == *SILENCE
+}
+
+fn indexed(line: &Line) -> bool {
+    line.scene
+        || line
+            .packets
+            .windows(2)
+            .any(|p| p[0] == p[1] && silent(&p[0]))
+}
+
 #[derive(Default)]
 pub(super) struct Anchors {
     small: HashMap<Packet, Point>,
@@ -40,6 +54,16 @@ fn prefix(packet: &Packet) -> u32 {
 // other recordings. Keep these packets for collision detection and sequential
 // playback but not as entry points. Run only on the publisher thread.
 fn seekable(line: &Line, index: usize, offset: usize) -> bool {
+    if !line.scene {
+        // A decoder page can begin a few packets after a suppressed pause.
+        // These are continuation candidates only. A matching prefix must
+        // already have played into this pause in the same edition.
+        let before = &line.packets[index.saturating_sub(9)..index];
+        if silent(&line.packets[index]) || !before.windows(2).any(|p| p[0] == p[1] && silent(&p[0]))
+        {
+            return false;
+        }
+    }
     offset < line.end
         && (index == 0
             || !line.packets[index + 1..]
@@ -66,7 +90,7 @@ impl Anchors {
     pub(super) fn new(lines: &[Line]) -> Self {
         let count = lines
             .iter()
-            .filter(|l| l.scene)
+            .filter(|l| indexed(l))
             .map(|l| l.packets.len())
             .sum::<usize>();
         if count < COMPACT_AT {
@@ -78,7 +102,7 @@ impl Anchors {
 
     fn small(lines: &[Line]) -> Self {
         let mut points = HashMap::new();
-        for (line, entry) in lines.iter().enumerate().filter(|(_, l)| l.scene) {
+        for (line, entry) in lines.iter().enumerate().filter(|(_, l)| indexed(l)) {
             let mut offset = 0;
             for (index, &packet) in entry.packets.iter().enumerate() {
                 points
@@ -93,7 +117,7 @@ impl Anchors {
             }
         }
         points.retain(|_, p| p.line != usize::MAX && seekable(&lines[p.line], p.index, p.offset));
-        for entry in lines.iter().filter(|l| !l.scene) {
+        for entry in lines.iter().filter(|l| !indexed(l)) {
             for packet in &entry.packets {
                 points.remove(packet);
             }
@@ -106,7 +130,7 @@ impl Anchors {
 
     fn compact(lines: &[Line], count: usize) -> Self {
         let mut entries = Vec::with_capacity(count);
-        for (line, entry) in lines.iter().enumerate().filter(|(_, l)| l.scene) {
+        for (line, entry) in lines.iter().enumerate().filter(|(_, l)| indexed(l)) {
             let mut offset = 0;
             for (index, packet) in entry.packets.iter().enumerate() {
                 entries.push(Entry {
@@ -135,7 +159,7 @@ impl Anchors {
         });
         // A non-scene token can make an otherwise unique scene token
         // ambiguous. Keep the table sorted until all such lookups finish.
-        for entry in lines.iter().filter(|l| !l.scene) {
+        for entry in lines.iter().filter(|l| !indexed(l)) {
             for packet in &entry.packets {
                 if let Some(i) = find(&entries, prefix(packet), packet, lines) {
                     entries[i].offset = EXCLUDED;
