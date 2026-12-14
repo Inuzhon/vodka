@@ -1,0 +1,63 @@
+# Local dialogue replacements
+
+VODKA can play a local voice package with either Opus backend. Playback is off by default. A package contains a catalogue of packet fingerprints and replacement recordings supplied by its author. The game archives stay unchanged.
+
+## Use a package
+
+1. Extract a trusted package to a dedicated, writable folder outside the source checkout. Find the folder containing `current.json`.
+2. From the extracted VODKA release folder, set the path in PowerShell before starting the game. For a package in a sibling folder named `dialogue`, use the following command.
+
+   ```powershell
+   $env:LARP_VOICE_DIR = (Resolve-Path -LiteralPath '..\dialogue').Path
+   ```
+
+3. Run your usual [VODKA command](../README.md#command-line) in that shell. Existing Voice Studio launchers can keep setting `VICTORY_VOICE_DIR`. The `LARP_VOICE_DIR` setting takes precedence.
+4. To disable replacement, close the game, clear both variables in the launching environment and start again.
+
+   ```powershell
+   Remove-Item Env:LARP_VOICE_DIR, Env:VICTORY_VOICE_DIR -ErrorAction SilentlyContinue
+   ```
+
+The package reader uses local files only. No plugin, editor or network service is required. An invalid initial catalogue produces a warning and leaves the original audio available.
+
+## What plays
+
+The decoder continues to process the original Opus packets. A unique match selects the replacement before the title trims frames or splits channels. Ordinary lines need a matching prefix. Scene tracks also support entry at distinctive packets partway through a line. Shared silence, ambiguous transitions and trailing padding are poor evidence for starting a new line.
+
+The streaming index keeps up to 80 ms of each recording in memory. A background worker fetches and verifies the rest. The full-recording cache is limited to 128 MiB per loaded edition. Packet tables, resident intros and any pinned previous editions use additional memory.
+
+When a seek starts beyond a resident intro, the first packet can play in the original language while the worker fetches the recording. The following packet must confirm the position. If the recording is still unavailable when needed, the decoder keeps the original for the rest of that continuous line. An update takes effect on a subsequent line.
+
+## Package layout
+
+| Path | Purpose |
+| --- | --- |
+| `current.json` | Selects the published catalogue. A v2 descriptor contains `version` set to 2 and `index` set to the lowercase BLAKE3 digest of the binary index. |
+| `indices/<digest>.bin` | Streaming index with the `VODKAV02` header, packet fingerprints and PCM intros. |
+| `takes/<digest>.wav` | Canonical 48 kHz mono PCM16 WAV. The digest covers the entire file including its 44-byte header. |
+| `global-v1.bin` | Optional recognition index for logging missing lines. Its matches cannot select a recording. |
+
+Write immutable WAVs and the index first, then atomically replace `current.json`. Keep old files available while playback may still refer to them. The file watcher checks for changes every half second. It keeps the previous edition if a new catalogue fails validation. Removing the descriptor clears replacements on the next refresh.
+
+For authors, the [v2 reader](../crates/larp-hle/src/modules/apu/voice/binary.rs) and [synthetic package builder](../crates/larp-hle/src/modules/apu/voice/binary/tests.rs) describe the binary layout. The reader also supports editable v1 catalogues. Each entry contains an ID, a frame count, a pre-skip, ordered packet hashes and durations, and an optional take digest. An optional `stream.json` snapshot is used only when its source digest matches the editable catalogue.
+
+The package directory also receives `last.json`, `playback.jsonl` and `missing.jsonl`. Playback logs rotate. Older missing-line logs accumulate in `missing-archive`. Keep these local if sharing a package. A playback counter measures decoded frames before the game's mixer.
+
+## Verify without the game
+
+Run the synthetic tests in the source checkout on Windows.
+
+```powershell
+cargo test --locked -p larp-hle --lib modules::apu
+```
+
+These tests generate their own packets and WAVs. They exercise both decoders, concurrent dialogue, hot reload, fallback, malformed inputs and cache eviction. To check a local v2 export without starting playback, run the following in a shell with `LARP_VOICE_DIR` set.
+
+```powershell
+$env:VICTORY_REVIEW_LIVE = $env:LARP_VOICE_DIR
+cargo test --locked -p larp-hle --lib validate_published_audio -- --ignored --nocapture
+```
+
+## Credits
+
+Adapted from VIctory and Voice Studio by Inuzhon and the VIctory contributors, based on VIctory revision `42b1a37bf7b20ce8ba94343d87dc2b48ebf150fc` and subsequent local streaming work, under GPL-3.0-or-later. This integration uses VODKA's existing XApu queue, decoder pool and output layout.
